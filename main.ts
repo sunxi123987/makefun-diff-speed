@@ -1,9 +1,13 @@
 // main.ts — the program the harness runs: `node /bot/main.ts` (node22).
-// It reads every case from /input/cases.json (a JSON array of {id, input}),
-// answers each one alone with runCases() from solve.js, and writes
-// /output/answers.json: a JSON array of the answers, one per case and in the
-// cases' order. Outside a container MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR
-// stand in for /input and /output.
+// It reads every case from /input/cases.json and writes /output/answers.json:
+// a JSON array of the answers, one per case and in the cases' order.
+// Outside a container MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR stand in
+// for /input and /output.
+//
+// The file is read as raw bytes and handed to runCases() in solve.js, whose
+// WebAssembly path diffs every case at the byte level and returns the whole
+// answers.json bytes; anything outside the generated shape falls back to
+// the string path there, which is correct by construction.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,17 +20,12 @@ setFlagsFromString('--no-incremental-marking');
 
 /** solve.js, imported by its URL (a .js module carries no types) and typed by its contract. */
 const { runCases } = (await import(new URL('./solve.js', import.meta.url).href)) as {
-  runCases: (raw: string) => unknown[];
+  runCases: (raw: Buffer) => Buffer;
 };
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const raw = readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8');
-// The raw file string, not a parsed object: runCases() finds each case's
-// old/new spans in it and cuts them into lines there, so the file is never
-// JSON.parsed (the harness runs a fresh process per case, and the parse was
-// a fifth of the cold time). runCases() falls back to JSON.parse if the file
-// is not exactly the generated shape.
+const raw = readFileSync(join(INPUT_DIR, 'cases.json'));
 const answers = runCases(raw);
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+writeFileSync(join(OUTPUT_DIR, 'answers.json'), answers);
