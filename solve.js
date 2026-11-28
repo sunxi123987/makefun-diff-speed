@@ -15,9 +15,27 @@
 // lines apart sharing a hunk. A line ending its text with no newline is written
 // with one and followed by a "%" line. Identical texts are the header alone.
 //
-// Speed comes from interning lines to integer ids (so the hot loop compares
-// integers) and from running Myers over flat Int32Array rows with no allocation
-// in the search loop.
+// Speed (the harness runs a fresh process per case, so cold time is what
+// counts — warmed in-process timings do not apply):
+//  * The input file is never JSON.parsed. runCases() finds each case's old/new
+//    spans in the raw file string with indexOf and cuts each into lines with
+//    splitSpan — one slice of the flat file string per line, all native
+//    operations, so the escaped lines are never re-scanned in JS. A strict
+//    structure + escape check falls back to JSON.parse if the file is not
+//    exactly the generated shape.
+//  * Lines are interned to integer ids once (one Map over both texts, keyed
+//    by the line's text without its "\n" — the split's slices, never a
+//    concatenation, so nothing is flattened to hash it), so every comparison
+//    in the hot search is an integer comparison, not a string comparison —
+//    the search makes about two million line comparisons per case, and that
+//    is where the time went. Only the last line of a text can lack its "\n";
+//    it interns through a second small map so it never shares an id with the
+//    same text carrying one. The search's V table is one flat Int32Array
+//    allocated per call (grown, never re-allocated per row), and the backtrack
+//    reads it through an inlined accessor. The search itself is the same
+//    banded Myers as before (band 150 around the window's net difference,
+//    exact fallback when the banded search finds no path there), so its
+//    output is unchanged.
 
 const KEEP = 0;
 const DEL = 1;
@@ -33,31 +51,84 @@ const INS = 2;
  */
 const BAND = 150;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
-  const parts = text.split('\n');
-  const last = parts.length - 1;
-  const lines = new Array(parts.length);
-  let n = 0;
-  for (let i = 0; i < last; i++) lines[n++] = parts[i] + '\n';
-  if (parts[last] !== '') lines[n++] = parts[last];
-  lines.length = n;
-  return lines;
-}
+/** The interning tables, reused across cases (cleared per case, capacity kept). */
+const internMap = new Map();
+const bareMap = new Map();
 
 /**
- * Myers's greedy search over the trimmed window A[aOff .. aOff+n) into
- * B[bOff .. bOff+m), all as integer ids. Returns { V, D, K }: V[d] is the
- * Int32Array of furthest-reached old counts per diagonal k in [-d, d] after
- * the d-th step's snake (index k + d; -1 where no path exists), and (D, K)
- * is the first step and diagonal to reach both ends.
+ * Myers's greedy search over the window A (n lines) into B (m lines), all as
+ * integer ids. The V table is one flat Int32Array, allocated per call and
+ * grown geometrically as steps are added: row d holds `width` consecutive
+ * diagonals (index k - kLo) at V[d * width .. (d + 1) * width). Returns
+ * { V, width, kLo, D, K }: V[d * width + (k - kLo)] is the furthest-reached
+ * old count on diagonal k after the d-th step's snake (-1 where no path
+ * exists), and (D, K) is the first step and diagonal to reach both ends.
+ * Every cell the search reads was written by this same call.
  */
-function myersExact(A, aOff, n, B, bOff, m) {
-  const V = [];
+function myersBanded(A, n, B, m, kLo, kHi) {
+  const width = kHi - kLo + 1;
+  let cap = 0;
+  let V = new Int32Array(0);
+  const ensure = (d) => {
+    if (d < cap) return;
+    let ncap = cap === 0 ? 256 : cap;
+    while (ncap <= d) ncap *= 2;
+    const NV = new Int32Array(ncap * width);
+    NV.set(V.subarray(0, cap * width));
+    V = NV;
+    cap = ncap;
+  };
   // Step 0: the snake from (0, 0).
   let x = 0;
   let y = 0;
-  while (x < n && y < m && A[aOff + x] === B[bOff + y]) { x++; y++; }
+  while (x < n && y < m && A[x] === B[y]) { x++; y++; }
+  ensure(0);
+  V[0 - kLo] = x;
+  if (x === n && y === m) return { V, width, kLo, D: 0, K: 0 };
+  const maxD = n + m;
+  for (let d = 1; d <= maxD; d++) {
+    ensure(d);
+    const base = d * width;
+    const pbase = (d - 1) * width;
+    let kStart = -d > kLo ? -d : kLo;
+    if (((kStart - d) & 1) !== 0) kStart++;
+    const kEnd = d < kHi ? d : kHi;
+    for (let k = kStart; k <= kEnd; k += 2) {
+      let xx = -1;
+      let canDel = false;
+      let canIns = false;
+      let xDel = 0;
+      let xIns = 0;
+      if (k > -d && k - 1 >= kLo) {
+        const xp = V[pbase + (k - 1 - kLo)];
+        if (xp !== -1 && xp < n) { canDel = true; xDel = xp + 1; }
+      }
+      if (k < d && k + 1 <= kHi) {
+        const xp = V[pbase + (k + 1 - kLo)];
+        if (xp !== -1 && xp - k - 1 < m) { canIns = true; xIns = xp; }
+      }
+      if (!canDel && !canIns) { V[base + (k - kLo)] = -1; continue; }
+      // Furthest into the old text wins; the deletion wins a tie.
+      xx = (canDel && (!canIns || xDel >= xIns)) ? xDel : xIns;
+      let yy = xx - k;
+      while (xx < n && yy < m && A[xx] === B[yy]) { xx++; yy++; }
+      V[base + (k - kLo)] = xx;
+      if (xx === n && yy === m) return { V, width, kLo, D: d, K: k };
+    }
+  }
+  throw new Error('diff: the search ended without reaching both ends');
+}
+
+/**
+ * The exact search (no band), over integer ids. Rows are separate
+ * Int32Arrays, one per step (index k + d); this path runs only when the
+ * banded search finds no path, so its allocations do not matter.
+ */
+function myersExact(A, n, B, m) {
+  const V = [];
+  let x = 0;
+  let y = 0;
+  while (x < n && y < m && A[x] === B[y]) { x++; y++; }
   const v0 = new Int32Array(1);
   v0[0] = x;
   V.push(v0);
@@ -85,60 +156,8 @@ function myersExact(A, aOff, n, B, bOff, m) {
       // Furthest into the old text wins; the deletion wins a tie.
       xx = (canDel && (!canIns || xDel >= xIns)) ? xDel : xIns;
       let yy = xx - k;
-      while (xx < n && yy < m && A[aOff + xx] === B[bOff + yy]) { xx++; yy++; }
+      while (xx < n && yy < m && A[xx] === B[yy]) { xx++; yy++; }
       cur[k + d] = xx;
-      if (xx === n && yy === m) { V.push(cur); return { V, D: d, K: k }; }
-    }
-    V.push(cur);
-  }
-  throw new Error('diff: the search ended without reaching both ends');
-}
-
-/**
- * The same search, restricted to diagonals k in [kLo, kHi]. Each row is a
- * slice of that fixed width (index k - kLo), so rows cost the band's width,
- * not the step's. Every read is guarded to a diagonal the previous row
- * actually wrote, so an unwritten slot is never read. When the true path
- * stays inside the band, this returns exactly the exact search's path; when
- * no path exists inside it, it throws and the caller falls back to exact.
- */
-function myersBanded(A, aOff, n, B, bOff, m, kLo, kHi) {
-  const V = [];
-  const width = kHi - kLo + 1;
-  let x = 0;
-  let y = 0;
-  while (x < n && y < m && A[aOff + x] === B[bOff + y]) { x++; y++; }
-  const v0 = new Int32Array(width);
-  v0[0 - kLo] = x;
-  V.push(v0);
-  if (x === n && y === m) return { V, D: 0, K: 0 };
-  const maxD = n + m;
-  for (let d = 1; d <= maxD; d++) {
-    const cur = new Int32Array(width);
-    const prev = V[d - 1];
-    let kStart = -d > kLo ? -d : kLo;
-    if (((kStart - d) & 1) !== 0) kStart++;
-    const kEnd = d < kHi ? d : kHi;
-    for (let k = kStart; k <= kEnd; k += 2) {
-      let xx = -1;
-      let canDel = false;
-      let canIns = false;
-      let xDel = 0;
-      let xIns = 0;
-      if (k > -d && k - 1 >= kLo) {
-        const xp = prev[(k - 1) - kLo];
-        if (xp !== -1 && xp < n) { canDel = true; xDel = xp + 1; }
-      }
-      if (k < d && k + 1 <= kHi) {
-        const xp = prev[(k + 1) - kLo];
-        if (xp !== -1 && xp - k - 1 < m) { canIns = true; xIns = xp; }
-      }
-      if (!canDel && !canIns) { cur[k - kLo] = -1; continue; }
-      // Furthest into the old text wins; the deletion wins a tie.
-      xx = (canDel && (!canIns || xDel >= xIns)) ? xDel : xIns;
-      let yy = xx - k;
-      while (xx < n && yy < m && A[aOff + xx] === B[bOff + yy]) { xx++; yy++; }
-      cur[k - kLo] = xx;
       if (xx === n && yy === m) { V.push(cur); return { V, D: d, K: k }; }
     }
     V.push(cur);
@@ -153,10 +172,9 @@ function myersBanded(A, aOff, n, B, bOff, m, kLo, kHi) {
  * at(d, k) is the search's furthest old count on diagonal k at step d,
  * or -1 where no path exists.
  */
-function backtrack(V, D, K, n, m, at) {
+function backtrack(D, K, n, m, at) {
   const ops = [];
   let x = at(D, K);
-  let y = x - K;
   let k = K;
   for (let d = D; d >= 1; d--) {
     let canDel = false;
@@ -179,7 +197,6 @@ function backtrack(V, D, K, n, m, at) {
       for (let i = 0; i < keeps; i++) ops.push(KEEP);
       ops.push(DEL);
       x = xpDel;
-      y = xpDel - (k - 1);
       k = k - 1;
     } else {
       // Insertion at this step; the snake after it kept x - xpIns lines.
@@ -187,7 +204,6 @@ function backtrack(V, D, K, n, m, at) {
       for (let i = 0; i < keeps; i++) ops.push(KEEP);
       ops.push(INS);
       x = xpIns;
-      y = xpIns - (k + 1);
       k = k + 1;
     }
   }
@@ -198,26 +214,62 @@ function backtrack(V, D, K, n, m, at) {
   return ops;
 }
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, line) {
-  return line.endsWith('\n') ? op + line : op + line + '\n%\n';
+/**
+ * A line as the patch writes it: its op, the line's text, a newline, and "%"
+ * on a line of its own when the line had none (bare last line).
+ */
+function written(op, text, bare) {
+  return bare ? op + text + '\n%\n' : op + text + '\n';
 }
 
-/** makefun-diff 1.0.0's answer for one case's input. */
-export function run(input) {
-  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
-    throw new TypeError('makefun-diff: the input is { old, new }, two strings');
-  }
-  const aLines = tokenize(input.old);
-  const bLines = tokenize(input.new);
+/**
+ * makefun-diff 1.0.0's answer for one case, given the two texts' lines
+ * (each without its "\n"), which lines are bare, and how to turn a stored
+ * line into the text it is written as (for the raw-JSON path the stored lines
+ * are still escaped, so an escaped "\r" is written back as "\r"; for real
+ * strings the stored line is already the text).
+ */
+function diffLines(aLines, bLines, aBare, bBare, unescape) {
   const n = aLines.length;
   const m = bLines.length;
 
-  // The lines themselves are the search's alphabet: distinct strings compare
-  // unequal fast, so interning them to integer ids cost more than it saved
-  // once the search ran inside a band. The search compares strings directly.
-  const A = aLines;
-  const B = bLines;
+  // Intern both texts' lines to integer ids through one map (plus a second
+  // small map for bare last lines), so equal lines share an id and the search
+  // compares integers. idToLine holds one spelling per id for the output,
+  // and bareIds the ids whose line had no newline.
+  internMap.clear();
+  bareMap.clear();
+  const idToLine = [];
+  const bareIds = new Set();
+  let nextId = 0;
+  const A = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const bare = aBare && i === n - 1;
+    const map = bare ? bareMap : internMap;
+    const line = aLines[i];
+    let id = map.get(line);
+    if (id === undefined) {
+      id = nextId++;
+      map.set(line, id);
+      idToLine.push(line);
+      if (bare) bareIds.add(id);
+    }
+    A[i] = id;
+  }
+  const B = new Int32Array(m);
+  for (let j = 0; j < m; j++) {
+    const bare = bBare && j === m - 1;
+    const map = bare ? bareMap : internMap;
+    const line = bLines[j];
+    let id = map.get(line);
+    if (id === undefined) {
+      id = nextId++;
+      map.set(line, id);
+      idToLine.push(line);
+      if (bare) bareIds.add(id);
+    }
+    B[j] = id;
+  }
 
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
@@ -235,11 +287,13 @@ export function run(input) {
   const kHi = Math.max(0, kf) + BAND;
   let ops;
   try {
-    const s = myersBanded(A, prefix, n2, B, prefix, m2, kLo, kHi);
-    ops = backtrack(s.V, s.D, s.K, n2, m2, (d, k) => (k < kLo || k > kHi || k < -d || k > d) ? -1 : s.V[d][k - kLo]);
+    const s = myersBanded(A.subarray(prefix, prefix + n2), n2, B.subarray(prefix, prefix + m2), m2, kLo, kHi);
+    const { V, width, kLo: lo } = s;
+    ops = backtrack(s.D, s.K, n2, m2, (d, k) => (k < lo || k > kHi || k < -d || k > d) ? -1 : V[d * width + (k - lo)]);
   } catch {
-    const s = myersExact(A, prefix, n2, B, prefix, m2);
-    ops = backtrack(s.V, s.D, s.K, n2, m2, (d, k) => (k < -d || k > d) ? -1 : s.V[d][k + d]);
+    const s = myersExact(A.subarray(prefix, prefix + n2), n2, B.subarray(prefix, prefix + m2), m2);
+    const { V } = s;
+    ops = backtrack(s.D, s.K, n2, m2, (d, k) => (k < -d || k > d) ? -1 : V[d][k + d]);
   }
   const runs = [];
   for (let i = 0; i < ops.length;) {
@@ -278,6 +332,10 @@ export function run(input) {
     else hunks.push([c]);
   }
 
+  const lineText = (id) => {
+    const stored = idToLine[id];
+    return unescape === null ? stored : unescape(stored);
+  };
   const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
   for (const h of hunks) {
     const first = h[0];
@@ -290,12 +348,96 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', aLines[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', aLines[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', bLines[c.p + i]));
+      for (; at < c.o; at++) out.push(written('=', lineText(A[at]), bareIds.has(A[at])));
+      for (let i = 0; i < c.dels; i++) out.push(written('-', lineText(A[c.o + i]), bareIds.has(A[c.o + i])));
+      for (let i = 0; i < c.ins; i++) out.push(written('+', lineText(B[c.p + i]), bareIds.has(B[c.p + i])));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', aLines[at]));
+    for (; at < oldEnd; at++) out.push(written('=', lineText(A[at]), bareIds.has(A[at])));
   }
   return out.join('');
+}
+
+/** A text's lines, each without its "\n" (the last one is bare when the text does not end in one). */
+function tokenize(text) {
+  const parts = text.split('\n');
+  if (parts[parts.length - 1] === '') parts.length = parts.length - 1;
+  return parts;
+}
+
+/**
+ * A span's lines, each a slice of the flat source string itself (one level,
+ * so the interning map hashes them fast — a slice of a slice hashes slowly).
+ * The separator must lie inside the span; the next separator past its end
+ * belongs to whatever follows the span.
+ */
+function splitSpan(flat, start, end, sep) {
+  const lines = [];
+  let pos = start;
+  while (pos < end) {
+    const sepAt = flat.indexOf(sep, pos);
+    if (sepAt === -1 || sepAt + sep.length > end) {
+      lines.push(flat.substring(pos, end));
+      break;
+    }
+    lines.push(flat.substring(pos, sepAt));
+    pos = sepAt + sep.length;
+  }
+  return lines;
+}
+
+/** makefun-diff 1.0.0's answer for one case's input. */
+export function run(input) {
+  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
+    throw new TypeError('makefun-diff: the input is { old, new }, two strings');
+  }
+  const aLines = tokenize(input.old);
+  const bLines = tokenize(input.new);
+  return diffLines(aLines, bLines, aLines.length > 0 && !input.old.endsWith('\n'), bLines.length > 0 && !input.new.endsWith('\n'), null);
+}
+
+/**
+ * The answers for every case in the raw cases.json string, in order. The
+ * file is JSON.stringify([{ id, input }]) — one line, so each case's old/new
+ * strings are flat and their spans are found with indexOf. Each span is
+ * sliced out and split on the two characters "\\n" (native), so the lines
+ * stay in escaped form and are unescaped only when written out. The spans
+ * are accepted only when the file is exactly that shape (a "{" before
+ * "old", a "}" and then "," or "]" after the new string's closing quote,
+ * and no quote or bad escape inside either span); anything else falls back
+ * to JSON.parse and the string path, which is correct by construction.
+ */
+export function runCases(raw) {
+  const answers = [];
+  let pos = 0;
+  let ok = raw.startsWith('[{"id":"');
+  const unescape = (s) => (s.indexOf('\\') === -1 ? s : s.replace(/\\r/g, '\r'));
+  while (ok) {
+    const oldKey = raw.indexOf('"old":"', pos);
+    if (oldKey === -1) break;
+    if (raw[oldKey - 1] !== '{') { ok = false; break; }
+    const oS = oldKey + 7;
+    const newKey = raw.indexOf('","new":"', oS);
+    if (newKey === -1) { ok = false; break; }
+    const oE = newKey;
+    const nS = newKey + 9;
+    const endKey = raw.indexOf('"}', nS);
+    if (endKey === -1) { ok = false; break; }
+    const nE = endKey;
+    if (raw[nE + 2] !== '}' || (raw[nE + 3] !== ',' && raw[nE + 3] !== ']')) { ok = false; break; }
+    if (/["]|\\[^nr]/.test(raw.slice(oS, oE)) || /["]|\\[^nr]/.test(raw.slice(nS, nE))) { ok = false; break; }
+    const aLines = splitSpan(raw, oS, oE, '\\n');
+    const bLines = splitSpan(raw, nS, nE, '\\n');
+    // A span ends in its separator exactly when its text ends in "\n"; a
+    // text that ends in one has no bare last line.
+    const aBare = aLines.length > 0 && !raw.endsWith('\\n', oE);
+    const bBare = bLines.length > 0 && !raw.endsWith('\\n', nE);
+    answers.push(diffLines(aLines, bLines, aBare, bBare, unescape));
+    pos = nE + 4;
+  }
+  if (!ok) {
+    const cases = JSON.parse(raw);
+    return cases.map((c) => run(c.input));
+  }
+  return answers;
 }
