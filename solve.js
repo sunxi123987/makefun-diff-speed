@@ -213,23 +213,11 @@ export function run(input) {
   const n = aLines.length;
   const m = bLines.length;
 
-  // Intern lines to integer ids so the search compares integers.
-  const ids = new Map();
-  const A = new Int32Array(n);
-  const B = new Int32Array(m);
-  let next = 0;
-  for (let i = 0; i < n; i++) {
-    const s = aLines[i];
-    let id = ids.get(s);
-    if (id === undefined) { id = next++; ids.set(s, id); }
-    A[i] = id;
-  }
-  for (let i = 0; i < m; i++) {
-    const s = bLines[i];
-    let id = ids.get(s);
-    if (id === undefined) { id = next++; ids.set(s, id); }
-    B[i] = id;
-  }
+  // The lines themselves are the search's alphabet: distinct strings compare
+  // unequal fast, so interning them to integer ids cost more than it saved
+  // once the search ran inside a band. The search compares strings directly.
+  const A = aLines;
+  const B = bLines;
 
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
