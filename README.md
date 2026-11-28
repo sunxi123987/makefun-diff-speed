@@ -14,7 +14,7 @@ Build (recompiles the .wasm and re-embeds it in solve.js):
 node ../diff-speed-build/build.mjs
 ```
 
-Validation: grade-local 4/4 on the practice set; 26 edge cases (empty texts, bare last lines, CRLF, pure insert/delete, swaps, repeated lines, unicode, long lines, and inputs that must fall back to the string path), 0 mismatches; a 3000-case fuzz against the kit's oracle is running.
+Validation: grade-local 4/4 on the practice set; 26 edge cases (empty texts, bare last lines, CRLF, pure insert/delete, swaps, repeated lines, unicode, long lines, and inputs that must fall back to the string path), 0 mismatches; 3000 fuzz cases against the kit's oracle (750 seeds), 0 mismatches.
 
 ## Run it
 
